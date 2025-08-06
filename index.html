@@ -1,0 +1,388 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Simple Face Recognition App</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+    <style>
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background-color: #f8f9fa;
+            color: #212529;
+        }
+        .container {
+            max-width: 900px;
+            margin: 2rem auto;
+            padding: 20px;
+            background: white;
+            border-radius: 10px;
+            box-shadow: 0 0 20px rgba(0, 0, 0, 0.1);
+        }
+        .video-container {
+            position: relative;
+            width: 100%;
+            margin-bottom: 20px;
+            border-radius: 8px;
+            overflow: hidden;
+            background: #000;
+        }
+        video {
+            width: 100%;
+            display: block;
+        }
+        canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+        }
+        .controls {
+            display: flex;
+            gap: 10px;
+            margin-bottom: 20px;
+            flex-wrap: wrap;
+        }
+        .results {
+            background: #f1f3f5;
+            padding: 15px;
+            border-radius: 8px;
+            min-height: 100px;
+        }
+        .face-box {
+            border: 2px solid #4c6ef5;
+            background: rgba(76, 110, 245, 0.1);
+            position: absolute;
+        }
+        h1 {
+            color: #343a40;
+            margin-bottom: 1.5rem;
+            text-align: center;
+        }
+        .admin-settings {
+            margin: 20px 0;
+        }
+        .log-entry {
+            border-bottom: 1px solid #dee2e6;
+            padding: 8px 0;
+        }
+        @media (max-width: 768px) {
+            .container {
+                margin: 1rem;
+                padding: 15px;
+            }
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>Simple Face Recognition</h1>
+        
+        <div class="video-container">
+            <video id="video" width="720" height="560" autoplay muted></video>
+            <canvas id="canvas"></canvas>
+        </div>
+        
+        <div class="controls">
+            <button id="startBtn" class="btn btn-primary">Start Camera</button>
+            <button id="detectBtn" class="btn btn-success" disabled>Detect Faces</button>
+            <button id="stopBtn" class="btn btn-danger" disabled>Stop Camera</button>
+            <button id="logBtn" class="btn btn-info">Enable Logging</button>
+        </div>
+        
+        <div class="results">
+            <h4>Detection Results:</h4>
+            <div id="results"></div>
+            <div class="mt-3">
+                <h4>Snapshots:</h4>
+                <div id="snapshots" class="d-flex flex-wrap gap-2"></div>
+            </div>
+            <div class="mt-3">
+                <h4>Logs:</h4>
+                <div id="logResults" class="log-results"></div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Load FaceAPI.js from CDN -->
+    <script src="https://cdn.jsdelivr.net/npm/face-api.js@0.22.2/dist/face-api.min.js"></script>
+    
+    <script>
+        // DOM elements
+        const video = document.getElementById('video');
+        const canvas = document.getElementById('canvas');
+        const resultsDiv = document.getElementById('results');
+        const startBtn = document.getElementById('startBtn');
+        const detectBtn = document.getElementById('detectBtn');
+        const stopBtn = document.getElementById('stopBtn');
+        
+        // Face detection variables
+        let detectionInterval;
+        let modelsLoaded = false;
+        let isLoggingEnabled = false;
+        let logs = [];
+        let lastDetectionTime = null;
+        let snapshotCounter = 1;
+        let lastSnapshotTime = 0;
+        const ANTI_SPOOFING_THRESHOLD = 0.8; // Minimum confidence for real face
+        
+        // Load models - this needs to be done first
+        async function loadModels() {
+            try {
+                await faceapi.nets.tinyFaceDetector.loadFromUri('https://justadudewhohacks.github.io/face-api.js/models');
+                await faceapi.nets.faceLandmark68Net.loadFromUri('https://justadudewhohacks.github.io/face-api.js/models');
+                await faceapi.nets.faceRecognitionNet.loadFromUri('https://justadudewhohacks.github.io/face-api.js/models');
+                modelsLoaded = true;
+                detectBtn.disabled = false;
+                console.log('Models loaded successfully');
+            } catch (error) {
+                console.error('Failed to load models:', error);
+                resultsDiv.innerHTML = `<div class="alert alert-danger">Failed to load face detection models. Please refresh the page.</div>`;
+            }
+        }
+        
+        // Start camera
+        async function startCamera() {
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({
+                    video: true,
+                    audio: false
+                });
+                video.srcObject = stream;
+                startBtn.disabled = true;
+                stopBtn.disabled = false;
+                resultsDiv.innerHTML = '<p>Camera started. Click "Detect Faces" to begin recognition.</p>';
+                
+                // Load models if not already loaded
+                if (!modelsLoaded) {
+                    await loadModels();
+                }
+            } catch (error) {
+                console.error('Error accessing camera:', error);
+                resultsDiv.innerHTML = `<div class="alert alert-danger">Error accessing camera: ${error.message}</div>`;
+            }
+        }
+        
+        // Stop camera
+        function stopCamera() {
+            const stream = video.srcObject;
+            if (stream) {
+                const tracks = stream.getTracks();
+                tracks.forEach(track => track.stop());
+                video.srcObject = null;
+                
+                // Stop detection if running
+                if (detectionInterval) {
+                    clearInterval(detectionInterval);
+                    detectionInterval = null;
+                }
+                
+                startBtn.disabled = false;
+                detectBtn.disabled = !modelsLoaded;
+                stopBtn.disabled = true;
+                resultsDiv.innerHTML = '<p>Camera stopped.</p>';
+                
+                // Clear canvas
+                const ctx = canvas.getContext('2d');
+                ctx.clearRect(0, 0, canvas.width, canvas.height);
+            }
+        }
+        
+        // Detect faces
+        async function detectFaces() {
+            if (!modelsLoaded) {
+                resultsDiv.innerHTML = '<div class="alert alert-warning">Models are still loading. Please wait...</div>';
+                return;
+            }
+            
+            detectBtn.disabled = true;
+            resultsDiv.innerHTML = '<p>Detecting faces...</p>';
+            
+            // Setup canvas
+            canvas.width = video.videoWidth;
+            canvas.height = video.videoHeight;
+            
+            // Run detection every 300ms
+            detectionInterval = setInterval(async () => {
+                const detections = await faceapi.detectAllFaces(
+                    video, 
+                    new faceapi.TinyFaceDetectorOptions()
+                ).withFaceLandmarks();
+                
+                // Clear previous results
+                const ctx = canvas.getContext('2d');
+                ctx.clearRect(0, 0, canvas.width, canvas.height);
+                
+                // Draw detections
+                faceapi.draw.drawDetections(canvas, detections);
+                faceapi.draw.drawFaceLandmarks(canvas, detections);
+                
+                // Update results with enhanced anti-spoofing check
+                if (detections.length > 0) {
+                    const confidence = detections[0].detection.score;
+                    const hasMovement = detectMovement(detections[0].landmarks.positions);
+                    const isRealFace = confidence >= ANTI_SPOOFING_THRESHOLD && hasMovement;
+                    
+                    let status;
+                    if (!hasMovement) {
+                        status = '<span class="text-danger">No movement detected (possible spoof)</span>';
+                    } else if (confidence < ANTI_SPOOFING_THRESHOLD) {
+                        status = '<span class="text-warning">Low confidence (possible spoof)</span>';
+                    } else {
+                        status = '<span class="text-success">Real Face (live)</span>';
+                    }
+                    
+                    resultsDiv.innerHTML = `
+                        <p><strong>${detections.length}</strong> face(s) detected</p>
+                        <p>Confidence: ${(detections[0].detection.score * 100).toFixed(2)}%</p>
+                        <p>Status: ${status}</p>
+                    `;
+
+                    // Take snapshot if face detected (max 1 per 5 seconds)
+                    const currentTime = Date.now();
+                    if (currentTime - lastSnapshotTime > 5000) {
+                        takeSnapshot();
+                        lastSnapshotTime = currentTime;
+                    }
+                    
+                    if (isLoggingEnabled) {
+                        logDetection(detections[0]);
+                    }
+                } else {
+                    resultsDiv.innerHTML = '<p>No faces detected</p>';
+                }
+            }, 300);
+        }
+        
+        // Take snapshot of detected face
+        function takeSnapshot() {
+            const canvas = document.createElement('canvas');
+            canvas.width = video.videoWidth;
+            canvas.height = video.videoHeight;
+            const ctx = canvas.getContext('2d');
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+            
+            const img = document.createElement('img');
+            img.src = canvas.toDataURL('image/png');
+            img.width = 200;
+            img.className = 'img-thumbnail';
+            img.alt = `Face detection snapshot ${snapshotCounter}`;
+            
+            const snapshotDiv = document.createElement('div');
+            snapshotDiv.className = 'snapshot';
+            snapshotDiv.innerHTML = `
+                <div class="text-center">
+                    <small class="text-muted">${new Date().toLocaleTimeString()}</small>
+                </div>
+            `;
+            snapshotDiv.prepend(img);
+            
+            document.getElementById('snapshots').prepend(snapshotDiv);
+            snapshotCounter++;
+        }
+
+        // Enhanced spoof detection with movement analysis
+        let lastLandmarks = null;
+        const MOVEMENT_THRESHOLD = 5; // Minimum movement distance in pixels
+        
+        function detectMovement(landmarks) {
+            if (!lastLandmarks) {
+                lastLandmarks = landmarks;
+                return false;
+            }
+            
+            let totalMovement = 0;
+            for (let i = 0; i < landmarks.length; i++) {
+                const dx = landmarks[i].x - lastLandmarks[i].x;
+                const dy = landmarks[i].y - lastLandmarks[i].y;
+                totalMovement += Math.sqrt(dx*dx + dy*dy);
+            }
+            
+            lastLandmarks = landmarks;
+            return totalMovement/landmarks.length > MOVEMENT_THRESHOLD;
+        }
+
+        // Log detection events
+        const logThrottleDelay = 1000; // Only log once per second max
+        let lastLogTime = 0;
+
+        function logDetection(detection) {
+            const now = Date.now();
+            if (now - lastLogTime < logThrottleDelay || !isLoggingEnabled) return;
+            lastLogTime = now;
+
+            // Use lower quality image for logs
+            const logCanvas = document.createElement('canvas');
+            logCanvas.width = 160; // Reduced size
+            logCanvas.height = 120;
+            const ctx = logCanvas.getContext('2d');
+            ctx.drawImage(video, 0, 0, logCanvas.width, logCanvas.height);
+            const imageData = logCanvas.toDataURL('image/webp', 0.5); // More efficient format
+            
+            const confidence = detection.detection.score;
+            const hasMovement = detectMovement(detection.landmarks.positions);
+            
+            const logEntry = {
+                timestamp: now,
+                confidence: confidence,
+                isReal: confidence >= ANTI_SPOOFING_THRESHOLD && hasMovement,
+                hasMovement: hasMovement,
+                image: imageData
+            };
+            
+            // Limit logs array size
+            if (logs.length > 20) logs.shift(); 
+            logs.push(logEntry);
+
+            // Batch DOM updates
+            requestAnimationFrame(() => {
+                const logDiv = document.getElementById('logResults');
+                // Limit displayed logs
+                if (logDiv.children.length >= 10) {
+                    logDiv.removeChild(logDiv.lastChild);
+                }
+                
+                const logItem = document.createElement('div');
+                logItem.className = 'log-entry';
+                logItem.innerHTML = `
+                    <p><strong>${new Date(logEntry.timestamp).toLocaleTimeString()}</strong></p>
+                    <p>Confidence: ${(logEntry.confidence * 100).toFixed(1)}%</p>
+                    <p>Movement: ${logEntry.hasMovement ? '✅' : '❌'}</p>
+                    <p>Status: ${logEntry.isReal ? '✅ Real' : '⚠️ Possible Spoof'}</p>
+                `;
+                logDiv.prepend(logItem);
+            });
+        }
+
+        // Capture frame for logging
+        function captureDetectionFrame() {
+            const canvas = document.createElement('canvas');
+            canvas.width = video.videoWidth;
+            canvas.height = video.videoHeight;
+            canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+            return canvas.toDataURL('image/jpeg', 0.7);
+        }
+
+        // Event listeners
+        startBtn.addEventListener('click', startCamera);
+        detectBtn.addEventListener('click', detectFaces);
+        stopBtn.addEventListener('click', stopCamera);
+        logBtn.addEventListener('click', () => {
+            isLoggingEnabled = !isLoggingEnabled;
+            logBtn.textContent = isLoggingEnabled ? 'Disable Logging' : 'Enable Logging';
+        });
+        
+        // Initialize - load models when page loads
+        document.addEventListener('DOMContentLoaded', () => {
+            loadModels();
+            
+            // Check if camera access is supported
+            if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                resultsDiv.innerHTML = '<div class="alert alert-warning">Your browser does not support camera access.</div>';
+                startBtn.disabled = true;
+            }
+        });
+    </script>
+</body>
+</html>
